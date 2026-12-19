@@ -26,9 +26,10 @@ import sys
 import json
 import argparse
 import datetime as dt
+import traceback
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Tuple, Dict, List
+from typing import Optional, Tuple, Dict, List, Set
 
 import requests
 import time
@@ -229,6 +230,52 @@ def resolve_target_yyyymmdd(date_arg: Optional[str], days_ago: int) -> str:
     return target.strftime("%Y%m%d")
 
 
+# ====== 빠진 날짜 이어받기(--catch-up) ======
+# GitHub 예약 실행은 몇 시간씩 밀리고 가끔 실패한다. "실행한 날의 전일"만 조회하면
+# 자정을 넘겨 시작된 날(2026-12-01·12-14 공시)이나 실패한 날(12-17 공시)이 통째로
+# 빠지고 다시 조회되지 않는다. 발송을 마친 날짜를 파일에 남겨 두고, 최근 며칠 중
+# 아직 안 보낸 날짜를 모두 조회한다.
+CATCHUP_WINDOW_DAYS = 7
+# 이 시각(KST) 전에 시작된 실행은 전날 예약분이 밀린 것으로 본다. 새벽에는 전일
+# 공시의 구조화 데이터가 아직 덜 채워져 있으므로 전일은 다음 실행에 맡긴다.
+DAY_READY_HOUR_KST = 7
+# 이 시간이 지나면 새 날짜를 시작하지 않고 다음 실행으로 넘긴다.
+CATCHUP_START_LIMIT_SEC = 900
+STATE_KEEP_DAYS = 30
+
+
+def latest_ready_date(now_kst: Optional[dt.datetime] = None) -> dt.date:
+    """데이터가 다 채워졌다고 볼 수 있는 가장 최근 공시일."""
+    now_kst = now_kst or dt.datetime.now(tz=KST)
+    return (now_kst - dt.timedelta(hours=DAY_READY_HOUR_KST)).date() - dt.timedelta(days=1)
+
+
+def catchup_window(latest: dt.date) -> List[str]:
+    """조회 후보 날짜. 최신 공시가 가장 중요하므로 최신순."""
+    return [
+        (latest - dt.timedelta(days=i)).strftime("%Y%m%d")
+        for i in range(CATCHUP_WINDOW_DAYS)
+    ]
+
+
+def load_done_dates(path: Path) -> Optional[Set[str]]:
+    """발송을 마친 날짜 목록. 기록이 없거나 깨졌으면 None."""
+    if not path.exists():
+        return None
+    try:
+        done = json.loads(path.read_text(encoding="utf-8"))["done"]
+        return {str(d) for d in done}
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        print(f"[warn] 발송 기록을 읽지 못함({path}): {exc}")
+        return None
+
+
+def save_done_dates(path: Path, done: Set[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kept = sorted(done)[-STATE_KEEP_DAYS:]
+    path.write_text(json.dumps({"done": kept}, indent=2) + "\n", encoding="utf-8")
+
+
 def num(x) -> Optional[int]:
     if x is None:
         return None
@@ -362,6 +409,10 @@ def tg_send(text: str, chat_id: str) -> None:
 # ====== OpenDART 호출 ======
 DART_RETRIES = 3
 DART_BACKOFF_SEC = 2
+# 공시 목록은 실패하면 그날 전체가 중단되므로 더 오래 버틴다(대기 합계 200초).
+# 2026-12-18에 접속 시간 초과가 약 1분 이어져 3회 재시도로는 넘기지 못했다.
+DART_LIST_RETRIES = 5
+DART_LIST_BACKOFF_SEC = 20
 DART_STATUS_NO_DATA = "013"  # 조회 데이터 없음 — 오류가 아님
 # 일시적 사유(요청 한도 초과·시스템 점검)라 재시도하면 풀린다
 DART_RETRYABLE_STATUS = {"020", "021", "800", "901"}
@@ -377,25 +428,31 @@ def note_dropped(context: str) -> None:
     print(f"[warn] 조회 실패로 공시 판정 불가: {context}")
 
 
-def dart_get(endpoint: str, params: Dict, context: str) -> Optional[Dict]:
+def dart_get(
+    endpoint: str,
+    params: Dict,
+    context: str,
+    retries: int = DART_RETRIES,
+    backoff_sec: int = DART_BACKOFF_SEC,
+) -> Optional[Dict]:
     """DART API 호출. 실패는 None으로 알리고 절대 조용히 넘어가지 않는다."""
-    for attempt in range(1, DART_RETRIES + 1):
+    for attempt in range(1, retries + 1):
         try:
             r = requests.get(f"{DART_BASE}/{endpoint}", params=params, timeout=20)
             r.raise_for_status()
             data = r.json()
         except (requests.RequestException, ValueError) as exc:
-            if attempt == DART_RETRIES:
+            if attempt == retries:
                 print(f"[warn] DART 호출 실패 {endpoint} ({context}): {exc}")
                 return None
-            time.sleep(DART_BACKOFF_SEC * attempt)
+            time.sleep(backoff_sec * attempt)
             continue
 
         status = str(data.get("status", ""))
         if status in ("000", DART_STATUS_NO_DATA):
             return data
-        if status in DART_RETRYABLE_STATUS and attempt < DART_RETRIES:
-            time.sleep(DART_BACKOFF_SEC * attempt)
+        if status in DART_RETRYABLE_STATUS and attempt < retries:
+            time.sleep(backoff_sec * attempt)
             continue
         print(
             f"[warn] DART status={status} {endpoint} ({context}): "
@@ -417,7 +474,13 @@ def dart_list(bgn_de: str, end_de: str) -> List[Dict]:
     out: List[Dict] = []
     while True:
         page = int(params["page_no"])
-        data = dart_get("list.json", params, f"공시목록 p{page}")
+        data = dart_get(
+            "list.json",
+            params,
+            f"공시목록 p{page}",
+            retries=DART_LIST_RETRIES,
+            backoff_sec=DART_LIST_BACKOFF_SEC,
+        )
         if data is None:
             # 목록이 중간에 잘리면 그날 공시 상당수가 통째로 사라진다. 조용히 넘기지 않는다.
             raise RuntimeError(
@@ -755,6 +818,9 @@ def is_asset_transfer_report(item: Dict) -> Tuple[bool, str]:
 
 # ====== 메인 ======
 def main(target_date: Optional[str] = None, dry_run: bool = False, min_stars: int = 1):
+    global _dropped_count
+    _dropped_count = 0  # 한 실행에서 여러 날짜를 조회하므로 날짜마다 새로 센다
+
     if not DART_API_KEY:
         raise RuntimeError("DART_API_KEY가 필요합니다.")
 
@@ -780,7 +846,8 @@ def main(target_date: Optional[str] = None, dry_run: bool = False, min_stars: in
         else:
             tg_send(text, chat_id)
 
-    start_run_budget()
+    if _run_deadline is None:  # 여러 날짜를 조회해도 예산은 실행 전체에서 공유한다
+        start_run_budget()
 
     today = target_date or kst_today_yyyymmdd()
     items = dart_list(today, today)
@@ -910,6 +977,62 @@ def main(target_date: Optional[str] = None, dry_run: bool = False, min_stars: in
         _send(f"KST {today} 기준 필터 통과 공시가 없습니다.")
 
 
+def run_date(
+    target_date: str, dry_run: bool, min_stars: int, will_retry: bool = False
+) -> bool:
+    """하루치를 조회·발송한다. 실패하면 텔레그램으로 알리고 False를 돌려준다."""
+    try:
+        main(target_date=target_date, dry_run=dry_run, min_stars=min_stars)
+        return True
+    except Exception as exc:
+        # 실행이 죽으면 텔레그램이 그냥 조용해져서, 사용자는 "오늘 신호가 없는 것"과
+        # "봇이 멈춘 것"을 구분할 수 없다. 최소한 실패 사실만은 알린다.
+        traceback.print_exc()
+        alert = (
+            f"🚨 DART 봇 실행 실패 (KST {target_date})\n"
+            f"{type(exc).__name__}: {exc}"
+        )
+        if will_retry:
+            alert += "\n다음 예약 실행에서 이 날짜를 다시 조회합니다."
+        print(alert)
+        if not dry_run and TG_TOKEN and TG_CHAT_ID:
+            try:
+                tg_send(alert, TG_CHAT_ID)
+            except Exception as send_exc:
+                print(f"[warn] 실패 알림 전송도 실패: {send_exc}")
+        return False
+
+
+def run_catch_up(state_path: Path, dry_run: bool, min_stars: int) -> bool:
+    """최근 CATCHUP_WINDOW_DAYS일 중 아직 안 보낸 날짜를 최신순으로 모두 조회한다."""
+    window = catchup_window(latest_ready_date())
+    done = load_done_dates(state_path)
+    if done is None:
+        # 첫 실행이거나 기록이 사라진 경우. 이미 보낸 날짜를 무더기로 다시 보내지
+        # 않도록 최신 하루만 조회하고, 그 이전은 보낸 것으로 간주한다.
+        print("[info] 발송 기록 없음 — 최신 하루만 조회")
+        done = set(window[1:])
+
+    pending = [d for d in window if d not in done]
+    print(f"[info] 조회할 날짜: {', '.join(pending) if pending else '없음(모두 발송 완료)'}")
+
+    started = time.monotonic()
+    all_ok = True
+    for i, target_date in enumerate(pending):
+        if i > 0 and time.monotonic() - started > CATCHUP_START_LIMIT_SEC:
+            print(f"[info] 시간 초과 — 다음 실행으로 넘김: {', '.join(pending[i:])}")
+            break
+        # 창의 가장 오래된 날짜는 다음 실행 때 창 밖으로 밀려난다
+        will_retry = target_date != window[-1]
+        if run_date(target_date, dry_run, min_stars, will_retry=will_retry):
+            done.add(target_date)
+        else:
+            all_ok = False
+        if not dry_run:
+            save_done_dates(state_path, done)
+    return all_ok
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DART 공시 필터 텔레그램 발송")
     parser.add_argument("--date", help="조회 기준일(KST) YYYYMMDD")
@@ -918,6 +1041,16 @@ if __name__ == "__main__":
         type=int,
         default=0,
         help="오늘(KST) 기준 며칠 전을 조회할지 지정 (기본값: 0)",
+    )
+    parser.add_argument(
+        "--catch-up",
+        action="store_true",
+        help=f"최근 {CATCHUP_WINDOW_DAYS}일 중 아직 안 보낸 날짜를 모두 조회 (예약 실행용, --state-file 필요)",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="발송을 마친 날짜를 기록하는 JSON 파일 경로",
     )
     parser.add_argument(
         "--dry-run",
@@ -933,24 +1066,26 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    if args.catch_up:
+        if not args.state_file:
+            parser.error("--catch-up에는 --state-file이 필요합니다.")
+        if args.date or args.days_ago:
+            parser.error("--catch-up은 --date/--days-ago와 함께 쓸 수 없습니다.")
+        ok = run_catch_up(args.state_file, args.dry_run, args.min_stars)
+        sys.exit(0 if ok else 1)
+
     try:
         target_date = resolve_target_yyyymmdd(args.date, args.days_ago)
     except ValueError as exc:
         raise SystemExit(f"입력 오류: {exc}")
 
-    try:
-        main(target_date=target_date, dry_run=args.dry_run, min_stars=args.min_stars)
-    except Exception as exc:
-        # 실행이 죽으면 텔레그램이 그냥 조용해져서, 사용자는 "오늘 신호가 없는 것"과
-        # "봇이 멈춘 것"을 구분할 수 없다. 최소한 실패 사실만은 알린다.
-        alert = (
-            f"🚨 DART 봇 실행 실패 (KST {target_date})\n"
-            f"{type(exc).__name__}: {exc}"
-        )
-        print(alert)
-        if not args.dry_run and TG_TOKEN and TG_CHAT_ID:
-            try:
-                tg_send(alert, TG_CHAT_ID)
-            except Exception as send_exc:
-                print(f"[warn] 실패 알림 전송도 실패: {send_exc}")
-        raise
+    ok = run_date(target_date, args.dry_run, args.min_stars)
+
+    # 수동으로 보낸 날짜도 기록해 예약 실행이 같은 날짜를 또 보내지 않게 한다.
+    # 데이터가 덜 채워진 날짜(당일 등)와 걸러서 보낸 경우(--min-stars)는 제외한다.
+    if ok and args.state_file and not args.dry_run and args.min_stars == 1:
+        done_dates = load_done_dates(args.state_file)
+        if done_dates is not None and target_date <= latest_ready_date().strftime("%Y%m%d"):
+            save_done_dates(args.state_file, done_dates | {target_date})
+
+    sys.exit(0 if ok else 1)

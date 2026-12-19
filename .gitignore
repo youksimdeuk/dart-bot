@@ -6,3 +6,4 @@ __pycache__/
 dry_run.log
 *.log
 .claude/
+.state/
